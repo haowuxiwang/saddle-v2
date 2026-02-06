@@ -1,0 +1,6 @@
+ttkbootstrap
+requests
+python-docx
+openpyxl
+pyinstaller
+pillow
