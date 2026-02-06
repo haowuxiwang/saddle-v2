@@ -4,6 +4,9 @@ import base64
 import os
 import re
 import html
+import io
+import mimetypes
+from PIL import Image, ImageOps, ImageFilter
 from docx import Document
 from docx.shared import Inches, Pt
 from openpyxl import Workbook
@@ -19,6 +22,8 @@ class SaddleEngine:
         self.current_api_url = None
         self.current_api_token = None
         self.current_model_name = None
+        self.max_image_side = 3000
+        self.min_image_side = 1200
 
     def set_log_callback(self, callback):
         self.log_callback = callback
@@ -61,17 +66,14 @@ class SaddleEngine:
         }
         
         data = {
-            'model': model
+            'model': model,
+            'lang': 'ch'
         }
         
         try:
-            with open(file_path, 'rb') as f:
-                file_content = f.read()
-                
-            # Multipart upload with 'file' key (not 'image')
+            upload_name, file_content, mime_type = self._prepare_upload_file(file_path)
             files = {
-                'file': (os.path.basename(file_path), file_content, 'image/jpeg') 
-                # Note: 'image/jpeg' is a generic guess, works for png too usually
+                'file': (upload_name, file_content, mime_type)
             }
             
             response = requests.post(url, files=files, data=data, headers=headers, verify=False, timeout=60)
@@ -96,6 +98,59 @@ class SaddleEngine:
         except Exception as e:
             self.log(f"Submission Failed: {e}")
             raise
+
+    def _prepare_upload_file(self, file_path):
+        mime_type, _ = mimetypes.guess_type(file_path)
+        if mime_type and mime_type.startswith("image/"):
+            try:
+                with Image.open(file_path) as img:
+                    original_format = img.format
+                    img = ImageOps.exif_transpose(img)
+                    width, height = img.size
+                    max_side = max(width, height)
+                    if max_side < self.min_image_side:
+                        scale = self.min_image_side / float(max_side)
+                        new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+                        img = img.resize(new_size, Image.LANCZOS)
+                        self.log(f"Image upscaled to {img.size[0]}x{img.size[1]}")
+                        width, height = img.size
+                        max_side = max(width, height)
+                    if max_side > self.max_image_side:
+                        scale = self.max_image_side / float(max_side)
+                        new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+                        img = img.resize(new_size, Image.LANCZOS)
+                        self.log(f"Image resized to {img.size[0]}x{img.size[1]}")
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    img = ImageOps.autocontrast(img)
+                    img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=150, threshold=3))
+                    output_format = "PNG"
+                    if original_format:
+                        fmt = original_format.upper()
+                        if fmt in ("PNG", "BMP", "TIFF", "WEBP", "JPEG", "JPG"):
+                            output_format = "PNG"
+                    if output_format == "JPEG" and img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    buf = io.BytesIO()
+                    save_kwargs = {}
+                    if output_format == "JPEG":
+                        save_kwargs["quality"] = 98
+                        save_kwargs["optimize"] = True
+                    elif output_format == "PNG":
+                        save_kwargs["optimize"] = True
+                    img.save(buf, format=output_format, **save_kwargs)
+                    data = buf.getvalue()
+                    ext = ".jpg" if output_format == "JPEG" else f".{output_format.lower()}"
+                    upload_name = os.path.splitext(os.path.basename(file_path))[0] + ext
+                    mime_type = "image/jpeg" if output_format == "JPEG" else f"image/{output_format.lower()}"
+                    return upload_name, data, mime_type
+            except Exception:
+                pass
+        with open(file_path, 'rb') as f:
+            data = f.read()
+        if not mime_type:
+            mime_type = "application/octet-stream"
+        return os.path.basename(file_path), data, mime_type
 
     def poll_async_task(self, job_id, progress_callback=None):
         """Poll for task result"""
@@ -163,7 +218,7 @@ class SaddleEngine:
     def run(self, input_path, output_dir, format_type, progress_callback=None):
         try:
             if not os.path.exists(output_dir):
-                os.makedirs(output_dir)
+                os.makedirs(output_dir, exist_ok=True)
 
             filename = os.path.splitext(os.path.basename(input_path))[0]
             
@@ -184,38 +239,43 @@ class SaddleEngine:
             result_data = None
             result_url_obj = full_result.get('data', {}).get('resultUrl') or full_result.get('resultUrl')
             
+            json_url = None
             if result_url_obj and isinstance(result_url_obj, dict):
-                json_url = result_url_obj.get('jsonUrl')
-                if json_url:
-                    json_url = json_url.strip().strip('`').strip().strip('"').strip("'")
-                    self.log(f"Downloading result from: {json_url[:50]}...")
-                    try:
-                        json_resp = requests.get(json_url, verify=False, timeout=60)
-                        if json_resp.status_code == 200:
-                            parsed = None
-                            try:
-                                parsed = json_resp.json()
-                            except json.JSONDecodeError:
-                                text = json_resp.text.strip()
-                                if text:
-                                    lines = [line for line in text.split('\n') if line.strip()]
-                                    parsed_items = []
-                                    for line in lines:
-                                        try:
-                                            parsed_items.append(json.loads(line))
-                                        except Exception:
-                                            continue
-                                    if parsed_items:
-                                        parsed = parsed_items
-                            if parsed is not None:
-                                result_data = parsed
-                        else:
-                            self.log(f"Warning: Failed to download result JSON. HTTP {json_resp.status_code}")
-                    except Exception as e:
-                        self.log(f"Warning: Error downloading result JSON: {e}")
+                json_url = result_url_obj.get('jsonUrl') or result_url_obj.get('url')
+            elif isinstance(result_url_obj, str):
+                json_url = result_url_obj
+
+            if json_url:
+                json_url = json_url.strip().strip('`').strip().strip('"').strip("'")
+                self.log(f"Downloading result from: {json_url[:50]}...")
+                try:
+                    json_resp = requests.get(json_url, verify=False, timeout=60)
+                    if json_resp.status_code == 200:
+                        parsed = None
+                        try:
+                            parsed = json_resp.json()
+                        except json.JSONDecodeError:
+                            text = json_resp.text.strip()
+                            if text:
+                                lines = [line for line in text.split('\n') if line.strip()]
+                                parsed_items = []
+                                for line in lines:
+                                    try:
+                                        parsed_items.append(json.loads(line))
+                                    except Exception:
+                                        continue
+                                if parsed_items:
+                                    parsed = parsed_items
+                        if parsed is not None:
+                            result_data = parsed
+                    else:
+                        self.log(f"Warning: Failed to download result JSON. HTTP {json_resp.status_code}")
+                except Exception as e:
+                    self.log(f"Warning: Error downloading result JSON: {e}")
 
             if not result_data:
                 # Fallback to embedded result if available
+                self.log("No resultUrl found in response, using embedded result.")
                 result_data = full_result.get('data', {}).get('result') or full_result.get('result') or full_result
 
             if isinstance(result_data, dict):
@@ -311,6 +371,12 @@ class SaddleEngine:
             if page_idx > 0:
                 doc.add_page_break()
 
+            pruned = item.get("prunedResult") or item.get("pruned_result")
+            if pruned and pruned.get("parsing_res_list"):
+                self._add_layout_text_to_doc(doc, pruned)
+                if '<table' in markdown_text or '<div' in markdown_text:
+                    self._add_html_tables_to_doc(doc, markdown_text)
+                continue
             if '<table' in markdown_text or '<div' in markdown_text:
                 self._add_html_to_doc(doc, markdown_text)
                 continue
@@ -364,6 +430,7 @@ class SaddleEngine:
                 table.style = 'Table Grid'
                 table.autofit = False
                 total_width = Inches(6.3)
+                font_size = Pt(9.5) if max_cols >= 12 else Pt(10.5)
                 weight_sum = sum(col_weights) if sum(col_weights) > 0 else max_cols
                 for i in range(max_cols):
                     table.columns[i].width = int(total_width * (col_weights[i] / weight_sum))
@@ -381,10 +448,10 @@ class SaddleEngine:
                             para = target_cell.paragraphs[0]
                             para.alignment = 1 if cell["align"] == "center" else 0
                             if para.runs:
-                                para.runs[0].font.size = Pt(10.5)
+                                para.runs[0].font.size = font_size
                             else:
                                 run = para.add_run(target_cell.text)
-                                run.font.size = Pt(10.5)
+                                run.font.size = font_size
                         col_idx += span
             elif btype == "text":
                 for line in self._html_to_lines(content):
@@ -397,6 +464,111 @@ class SaddleEngine:
     def _strip_html(self, text):
         cleaned = re.sub(r'<[^>]+>', '', text)
         return html.unescape(cleaned).strip()
+
+    def _add_html_tables_to_doc(self, doc, html_text):
+        blocks = self._iter_html_blocks(html_text)
+        for btype, content in blocks:
+            if btype != "table":
+                continue
+            table_rows, max_cols, col_weights = self._parse_html_table(content)
+            if not table_rows:
+                continue
+            table = doc.add_table(rows=len(table_rows), cols=max_cols)
+            table.style = 'Table Grid'
+            table.autofit = False
+            total_width = Inches(6.3)
+            font_size = Pt(9.5) if max_cols >= 12 else Pt(10.5)
+            weight_sum = sum(col_weights) if sum(col_weights) > 0 else max_cols
+            for i in range(max_cols):
+                table.columns[i].width = int(total_width * (col_weights[i] / weight_sum))
+            for r_idx, row_data in enumerate(table_rows):
+                col_idx = 0
+                for cell in row_data:
+                    if col_idx >= max_cols:
+                        break
+                    target_cell = table.cell(r_idx, col_idx)
+                    span = cell["colspan"]
+                    if span > 1 and col_idx + span - 1 < max_cols:
+                        target_cell = target_cell.merge(table.cell(r_idx, col_idx + span - 1))
+                    target_cell.text = cell["text"]
+                    if target_cell.paragraphs:
+                        para = target_cell.paragraphs[0]
+                        para.alignment = 1 if cell["align"] == "center" else 0
+                        if para.runs:
+                            para.runs[0].font.size = font_size
+                        else:
+                            run = para.add_run(target_cell.text)
+                            run.font.size = font_size
+                    col_idx += span
+
+    def _add_layout_text_to_doc(self, doc, pruned_result):
+        blocks = []
+        for b in pruned_result.get("parsing_res_list", []):
+            if not isinstance(b, dict):
+                continue
+            if b.get("block_label") != "text":
+                continue
+            text = b.get("block_content")
+            bbox = b.get("block_bbox")
+            if not text or not bbox or len(bbox) < 4:
+                continue
+            blocks.append({"text": str(text), "bbox": bbox})
+        if not blocks:
+            return
+        width = pruned_result.get("width") or 1200
+        lines = self._layout_blocks_to_lines(blocks, width)
+        for line in lines:
+            if not line:
+                continue
+            para = doc.add_paragraph()
+            run = para.add_run(line)
+            run.font.size = Pt(11)
+            run.font.name = "Consolas"
+
+    def _layout_blocks_to_lines(self, blocks, page_width):
+        entries = []
+        for b in blocks:
+            x1, y1, x2, y2 = b["bbox"][:4]
+            y_center = (y1 + y2) / 2.0
+            height = max(1, y2 - y1)
+            text = b["text"].replace("\n", " ").strip()
+            if not text:
+                continue
+            entries.append({"x": x1, "y": y_center, "h": height, "text": text})
+        if not entries:
+            return []
+        heights = sorted(e["h"] for e in entries)
+        median_height = heights[len(heights) // 2]
+        tolerance = max(8, int(median_height * 0.6))
+        entries.sort(key=lambda e: (e["y"], e["x"]))
+        lines = []
+        current = []
+        current_y = None
+        for e in entries:
+            if current_y is None or abs(e["y"] - current_y) > tolerance:
+                if current:
+                    lines.append(current)
+                current = [e]
+                current_y = e["y"]
+            else:
+                current.append(e)
+        if current:
+            lines.append(current)
+        col_width = max(6.0, float(page_width) / 120.0)
+        output = []
+        for line in lines:
+            line.sort(key=lambda e: e["x"])
+            cursor = 0
+            parts = []
+            for e in line:
+                start = int(e["x"] / col_width)
+                if start > cursor:
+                    parts.append(" " * (start - cursor))
+                    cursor = start
+                parts.append(e["text"])
+                cursor += len(e["text"])
+            output.append("".join(parts).rstrip())
+        return output
 
     def convert_to_excel(self, result, output_path):
         self.log("Generating Excel spreadsheet...")
@@ -524,6 +696,7 @@ class SaddleEngine:
         return blocks
 
     def _html_to_lines(self, text):
+        text = re.sub(r'</\s*(p|div|tr|li|h[1-6])\s*>', '\n', text, flags=re.IGNORECASE)
         text = re.sub(r'<br\s*/?>', '\n', text, flags=re.IGNORECASE)
         plain = self._strip_html(text)
         return [l.strip() for l in plain.split('\n') if l.strip()]
@@ -536,7 +709,7 @@ class SaddleEngine:
             row_html = row_match.group(1)
             row_cells = []
             col_idx = 0
-            for cell_match in re.finditer(r'<td([^>]*)>(.*?)</td>', row_html, re.IGNORECASE | re.DOTALL):
+            for cell_match in re.finditer(r'<t[dh]([^>]*)>(.*?)</t[dh]>', row_html, re.IGNORECASE | re.DOTALL):
                 attrs = cell_match.group(1)
                 cell_text = self._strip_html(cell_match.group(2))
                 colspan = self._get_colspan(attrs)
@@ -613,8 +786,8 @@ class SaddleEngine:
             
         if not rows: return
         
-        # Create table
-        table = doc.add_table(rows=len(rows), cols=len(rows[0]))
+        max_cols = max(len(r) for r in rows)
+        table = doc.add_table(rows=len(rows), cols=max_cols)
         table.style = 'Table Grid'
         
         for r_idx, row_data in enumerate(rows):

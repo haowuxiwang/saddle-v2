@@ -13,10 +13,21 @@ def build_exe():
         '--onefile',
         '--noconsole',
         '--clean',
+        '--paths=.',
         '--hidden-import=ttkbootstrap',
         '--hidden-import=PIL',
         '--hidden-import=docx',
         '--hidden-import=openpyxl',
+        '--hidden-import=tkinterdnd2',
+        '--hidden-import=ui',
+        '--hidden-import=ui.main_window',
+        '--hidden-import=core',
+        '--hidden-import=core.config_manager',
+        '--hidden-import=core.saddle_engine',
+        '--collect-submodules=ui',
+        '--collect-submodules=core',
+        '--add-data=ui;ui',
+        '--add-data=core;core',
         # Add data if needed
         # '--add-data=path/to/data;dest_folder' 
     ]

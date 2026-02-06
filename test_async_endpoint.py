@@ -11,7 +11,7 @@ import sys
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 API_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-TOKEN = "26f37846752b6d93003fd17cdb6182a9fda4ab94"
+TOKEN = "YOUR_TOKEN"
 MODEL = "PaddleOCR-VL-1.5"
 
 def get_dummy_image_b64():

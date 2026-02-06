@@ -16,7 +16,7 @@ def get_dummy_image_b64():
 
 # HTTP instead of HTTPS
 API_URL = "http://df2dt7zevdv631k3.aistudio-app.com/layout-parsing"
-TOKEN = "26f37846752b6d93003fd17cdb6182a9fda4ab94"
+TOKEN = "YOUR_TOKEN"
 
 def test_sync_http():
     print(f"Testing Sync URL (HTTP): {API_URL}", flush=True)

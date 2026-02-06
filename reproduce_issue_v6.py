@@ -10,7 +10,7 @@ def get_dummy_image_b64():
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-TOKEN = "26f37846752b6d93003fd17cdb6182a9fda4ab94"
+TOKEN = "YOUR_TOKEN"
 
 def test_models():
     print("\n--- Testing Model Name Variations ---")

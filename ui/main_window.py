@@ -47,6 +47,9 @@ class AppUI:
         self.debug_mode = ttk.BooleanVar(value=False)
         self.tasks = {}
         self.last_output_dir = None
+        self.is_processing = False
+        self.supported_file_exts = {".pdf", ".jpg", ".jpeg", ".png", ".bmp"}
+        self.supported_image_exts = {".jpg", ".jpeg", ".png", ".bmp"}
         
         # --- Thread Communication ---
         self.msg_queue = queue.Queue()
@@ -55,6 +58,7 @@ class AppUI:
         self._setup_window()
         self._apply_styles()
         self._build_layout()
+        self._set_stage("上传")
         
         # --- Start Event Listener ---
         self._start_queue_listener()
@@ -121,9 +125,36 @@ class AppUI:
         container.pack(fill=BOTH, expand=YES)
         
         self._build_topbar(container)
-        
-        self.main_panel = ttk.Frame(container, style="Main.TFrame")
-        self.main_panel.pack(fill=BOTH, expand=YES, padx=30, pady=(10, 30))
+
+        main_wrapper = ttk.Frame(container, style="Main.TFrame")
+        main_wrapper.pack(fill=BOTH, expand=YES)
+
+        canvas = ttk.Canvas(main_wrapper, background=self.COLOR_BG_MAIN, highlightthickness=0)
+        vscroll = ttk.Scrollbar(main_wrapper, orient=VERTICAL, command=canvas.yview, bootstyle="secondary-round")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side=LEFT, fill=BOTH, expand=YES)
+        vscroll.pack(side=RIGHT, fill=Y)
+
+        self.main_panel = ttk.Frame(canvas, style="Main.TFrame")
+        canvas_window = canvas.create_window((0, 0), window=self.main_panel, anchor="nw")
+        self.main_panel.configure(padding=(30, 10, 30, 30))
+
+        def on_configure(_event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(canvas_window, width=canvas.winfo_width())
+
+        self.main_panel.bind("<Configure>", on_configure)
+
+        def on_canvas_configure(event):
+            canvas.itemconfigure(canvas_window, width=event.width)
+
+        canvas.bind("<Configure>", on_canvas_configure)
+
+        def on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind("<MouseWheel>", on_mousewheel)
+        self.main_panel.bind("<MouseWheel>", on_mousewheel)
         
         self._build_main_panel()
 
@@ -155,8 +186,11 @@ class AppUI:
         
         self.drop_area = ttk.Frame(drop_frame, style="Main.TFrame", relief="solid", borderwidth=1)
         self.drop_area.pack(fill=X, ipady=20)
-        ttk.Label(self.drop_area, text="拖拽文件到这里，或点击添加", font=("Segoe UI Semibold", 11), foreground=self.COLOR_PRIMARY, background=self.COLOR_BG_MAIN).pack(pady=8)
-        ttk.Button(self.drop_area, text="添加文件", command=self._browse_files, bootstyle="primary-outline").pack()
+        ttk.Label(self.drop_area, text="拖拽文件或文件夹到这里，或点击添加", font=("Segoe UI Semibold", 11), foreground=self.COLOR_PRIMARY, background=self.COLOR_BG_MAIN).pack(pady=8)
+        drop_actions = ttk.Frame(self.drop_area, style="Main.TFrame")
+        drop_actions.pack()
+        ttk.Button(drop_actions, text="添加文件", command=self._browse_files, bootstyle="primary-outline").pack(side=LEFT, padx=(0, 8))
+        ttk.Button(drop_actions, text="添加文件夹", command=self._browse_folder, bootstyle="primary-outline").pack(side=LEFT)
         
         self._setup_drag_and_drop()
         
@@ -195,6 +229,18 @@ class AppUI:
             background=self.COLOR_BG_MAIN
         )
         self.status_label.pack(side=LEFT)
+        
+        self.stage_container = ttk.Frame(section_file, style="Main.TFrame")
+        self.stage_container.pack(fill=X, pady=(4, 6))
+        ttk.Label(self.stage_container, text="步骤：", style="Normal.TLabel", background=self.COLOR_BG_MAIN, foreground="#666666").pack(side=LEFT)
+        self.stage_order = ["上传", "识别", "完成", "导出"]
+        self.stage_labels = {}
+        for idx, name in enumerate(self.stage_order):
+            if idx > 0:
+                ttk.Label(self.stage_container, text="→", style="Normal.TLabel", background=self.COLOR_BG_MAIN, foreground="#999999").pack(side=LEFT, padx=6)
+            label = ttk.Label(self.stage_container, text=name, style="Normal.TLabel", background=self.COLOR_BG_MAIN, foreground="#999999")
+            label.pack(side=LEFT)
+            self.stage_labels[name] = label
         
         # Slim Progress Bar
         self.progress = ttk.Progressbar(section_file, mode=INDETERMINATE, bootstyle="success")
@@ -282,6 +328,11 @@ class AppUI:
         paths = filedialog.askopenfilenames(title="Select Input Files", filetypes=filetypes)
         if paths:
             self._add_files(list(paths))
+
+    def _browse_folder(self):
+        path = filedialog.askdirectory(title="Select Input Folder")
+        if path:
+            self._add_files([path])
 
     def _browse_output_dir(self):
         path = filedialog.askdirectory(title="Select Output Folder")
@@ -378,8 +429,10 @@ class AppUI:
             Messagebox.show_error("Missing Information", f"Please fill in:\n\n• " + "\n• ".join(missing_fields))
             return
         
+        self.is_processing = True
         self.convert_btn.configure(state='disabled', text="处理中...")
         self.update_status('processing', "Status: Processing...")
+        self._set_stage("识别")
         
         self.log_area.text.configure(state='normal')
         self.log_area.delete('1.0', END)
@@ -450,53 +503,94 @@ class AppUI:
     def _open_settings(self):
         win = ttk.Toplevel(self.root)
         win.title("设置")
-        win.geometry("520x380")
+        win.geometry("560x440")
+        win.minsize(520, 380)
+        win.resizable(True, True)
         win.transient(self.root)
         win.grab_set()
-        
-        container = ttk.Frame(win, style="Main.TFrame")
-        container.pack(fill=BOTH, expand=YES, padx=20, pady=20)
-        
-        ttk.Label(container, text="连接设置", style="Header.TLabel").pack(anchor=W, pady=(0, 10))
-        
-        row1 = ttk.Frame(container, style="Main.TFrame")
-        row1.pack(fill=X, pady=6)
-        ttk.Label(row1, text="API URL", style="Normal.TLabel", background=self.COLOR_BG_MAIN).pack(anchor=W, pady=(0, 2))
-        ttk.Entry(row1, textvariable=self.api_url).pack(fill=X)
-        
-        row2 = ttk.Frame(container, style="Main.TFrame")
-        row2.pack(fill=X, pady=6)
-        ttk.Label(row2, text="Access Token", style="Normal.TLabel", background=self.COLOR_BG_MAIN).pack(anchor=W, pady=(0, 2))
-        ttk.Entry(row2, textvariable=self.api_token, show="•").pack(fill=X)
-        
-        advanced_var = ttk.BooleanVar(value=False)
-        advanced_frame = ttk.Frame(container, style="Main.TFrame")
-        advanced_frame.pack(fill=X, pady=(10, 0))
-        
+
+        wrapper = ttk.Frame(win, style="Main.TFrame")
+        wrapper.pack(fill=BOTH, expand=YES)
+
+        canvas = ttk.Canvas(wrapper, background=self.COLOR_BG_MAIN, highlightthickness=0)
+        vscroll = ttk.Scrollbar(wrapper, orient=VERTICAL, command=canvas.yview, bootstyle="secondary-round")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side=LEFT, fill=BOTH, expand=YES)
+        vscroll.pack(side=RIGHT, fill=Y)
+
+        container = ttk.Frame(canvas, style="Main.TFrame")
+        canvas_window = canvas.create_window((0, 0), window=container, anchor="nw")
+        container.configure(padding=20)
+
+        def on_configure(_event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(canvas_window, width=canvas.winfo_width())
+
+        container.bind("<Configure>", on_configure)
+        def on_canvas_configure(event):
+            canvas.itemconfigure(canvas_window, width=event.width)
+        canvas.bind("<Configure>", on_canvas_configure)
+
+        def on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        win.bind("<MouseWheel>", on_mousewheel)
+
+        connect_section = ttk.Labelframe(container, text="连接设置", style="Main.TLabelframe", padding=10)
+        connect_section.pack(fill=X, pady=(0, 12))
+        connect_section.columnconfigure(1, weight=1)
+
+        ttk.Label(connect_section, text="API URL", style="Normal.TLabel", background=self.COLOR_BG_MAIN).grid(row=0, column=0, sticky=W, padx=(0, 10), pady=(0, 8))
+        ttk.Entry(connect_section, textvariable=self.api_url).grid(row=0, column=1, sticky=EW, pady=(0, 8))
+
+        ttk.Label(connect_section, text="Access Token", style="Normal.TLabel", background=self.COLOR_BG_MAIN).grid(row=1, column=0, sticky=W, padx=(0, 10))
+        token_entry = ttk.Entry(connect_section, textvariable=self.api_token, show="•")
+        token_entry.grid(row=1, column=1, sticky=EW)
+
+        show_token_var = ttk.BooleanVar(value=False)
+        def toggle_token():
+            token_entry.configure(show="" if show_token_var.get() else "•")
+        ttk.Checkbutton(connect_section, text="显示", variable=show_token_var, command=toggle_token, bootstyle="secondary").grid(row=1, column=2, padx=(8, 0))
+
+        advanced_section = ttk.Labelframe(container, text="高级设置", style="Main.TLabelframe", padding=10)
+        advanced_section.pack(fill=X, pady=(0, 12))
+
+        advanced_var = ttk.BooleanVar(value=True)
         def toggle_advanced():
             if advanced_var.get():
-                model_row.pack(fill=X, pady=6)
+                model_row.pack(fill=X, pady=(6, 0))
             else:
                 model_row.pack_forget()
-        
-        ttk.Checkbutton(advanced_frame, text="高级设置", variable=advanced_var, command=toggle_advanced, bootstyle="secondary").pack(anchor=W)
-        
-        model_row = ttk.Frame(container, style="Main.TFrame")
-        ttk.Label(model_row, text="Model Name", style="Normal.TLabel", background=self.COLOR_BG_MAIN).pack(anchor=W, pady=(0, 2))
-        ttk.Entry(model_row, textvariable=self.model_name).pack(fill=X)
-        
-        output_section = ttk.Frame(container, style="Main.TFrame")
-        output_section.pack(fill=X, pady=(16, 0))
-        ttk.Label(output_section, text="输出设置", style="Header.TLabel").pack(anchor=W, pady=(0, 8))
-        ttk.Checkbutton(output_section, text="使用自定义输出目录", variable=self.custom_output_enabled, bootstyle="secondary").pack(anchor=W)
-        
+
+        ttk.Checkbutton(advanced_section, text="启用高级设置", variable=advanced_var, command=toggle_advanced, bootstyle="secondary").pack(anchor=W)
+
+        model_row = ttk.Frame(advanced_section, style="Main.TFrame")
+        ttk.Label(model_row, text="模型名称", style="Normal.TLabel", background=self.COLOR_BG_MAIN).pack(anchor=W, pady=(0, 2))
+        model_values = ["PaddleOCR-VL-1.5"]
+        model_combo = ttk.Combobox(model_row, textvariable=self.model_name, values=model_values)
+        model_combo.pack(fill=X)
+        toggle_advanced()
+
+        output_section = ttk.Labelframe(container, text="输出设置", style="Main.TLabelframe", padding=10)
+        output_section.pack(fill=X, pady=(0, 12))
+
+        def toggle_output_dir():
+            enabled = self.custom_output_enabled.get()
+            out_entry.configure(state="normal" if enabled else "disabled")
+            out_btn.configure(state="normal" if enabled else "disabled")
+
+        ttk.Checkbutton(output_section, text="使用自定义输出目录", variable=self.custom_output_enabled, command=toggle_output_dir, bootstyle="secondary").pack(anchor=W, pady=(0, 6))
+
         out_row = ttk.Frame(output_section, style="Main.TFrame")
-        out_row.pack(fill=X, pady=6)
-        ttk.Entry(out_row, textvariable=self.custom_output_dir).pack(side=LEFT, fill=X, expand=YES, padx=(0, 8))
-        ttk.Button(out_row, text="选择", command=self._browse_output_dir, bootstyle="primary-outline").pack(side=LEFT)
-        
+        out_row.pack(fill=X)
+        out_entry = ttk.Entry(out_row, textvariable=self.custom_output_dir)
+        out_entry.pack(side=LEFT, fill=X, expand=YES, padx=(0, 8))
+        out_btn = ttk.Button(out_row, text="选择", command=self._browse_output_dir, bootstyle="primary-outline")
+        out_btn.pack(side=LEFT)
+        toggle_output_dir()
+
         btn_row = ttk.Frame(container, style="Main.TFrame")
-        btn_row.pack(fill=X, pady=(20, 0))
+        btn_row.pack(fill=X, pady=(12, 10))
         ttk.Button(btn_row, text="保存", command=lambda: self._save_config(win), bootstyle="success").pack(side=RIGHT)
         ttk.Button(btn_row, text="关闭", command=win.destroy, bootstyle="secondary-outline").pack(side=RIGHT, padx=(0, 8))
 
@@ -507,31 +601,63 @@ class AppUI:
             self.debug_panel.pack_forget()
 
     def _setup_drag_and_drop(self):
+        targets = [self.drop_area, self.root]
+        try:
+            targets.extend(self.drop_area.winfo_children())
+        except Exception:
+            pass
+        try:
+            from tkinterdnd2 import DND_FILES
+            for widget in targets:
+                if hasattr(widget, "drop_target_register"):
+                    widget.drop_target_register(DND_FILES)
+                    widget.dnd_bind('<<Drop>>', self._on_drop)
+        except Exception:
+            pass
         try:
             self.root.tk.call('package', 'require', 'tkdnd')
-            self.root.tk.call('tkdnd::drop_target', 'register', self.drop_area._w, '*')
-            self.drop_area.bind('<<Drop>>', self._on_drop)
+            for widget in targets:
+                self.root.tk.call('tkdnd::drop_target', 'register', widget._w, '*')
+                widget.bind('<<Drop>>', self._on_drop)
         except Exception:
             pass
 
     def _on_drop(self, event):
-        data = event.data
         try:
-            paths = self.root.tk.splitlist(data)
-            self._add_files(list(paths))
+            data = event.data
+            paths = self._parse_drop_paths(data)
+            if paths:
+                self._add_files(paths)
         except Exception:
             pass
 
-    def _add_files(self, paths):
-        added_any = False
+    def _parse_drop_paths(self, data):
+        if not data:
+            return []
+        try:
+            paths = self.root.tk.splitlist(data)
+        except Exception:
+            paths = [data]
+        cleaned = []
         for path in paths:
-            if not path:
-                continue
-            file_path = path.strip()
+            file_path = str(path).strip()
             if file_path.startswith('{') and file_path.endswith('}'):
                 file_path = file_path[1:-1]
-            if not os.path.exists(file_path):
-                continue
+            if file_path.lower().startswith("file:///"):
+                file_path = file_path[8:]
+            elif file_path.lower().startswith("file://"):
+                file_path = file_path[7:]
+            file_path = file_path.lstrip("/").replace("/", os.sep)
+            file_path = os.path.normpath(file_path)
+            cleaned.append(file_path)
+        return cleaned
+
+    def _add_files(self, paths):
+        if self._should_reset_tasks_for_new_input():
+            self._clear_tasks(log_message=False)
+        added_any = False
+        expanded_paths = self._expand_input_paths(paths)
+        for file_path in expanded_paths:
             if any(info["path"] == file_path for info in self.tasks.values()):
                 continue
             file_name = os.path.basename(file_path)
@@ -540,8 +666,41 @@ class AppUI:
             added_any = True
             
         if added_any:
-            # Reset button state to allow starting new conversion
             self.convert_btn.configure(state='normal', text="开始", command=self._start_conversion)
+            self._set_stage("上传")
+        else:
+            self._log("未找到可识别的文件，请选择图片或 PDF，或包含图片的文件夹。")
+
+    def _expand_input_paths(self, paths):
+        expanded = []
+        for path in paths:
+            if not path:
+                continue
+            file_path = path.strip()
+            if file_path.startswith('{') and file_path.endswith('}'):
+                file_path = file_path[1:-1]
+            if not os.path.exists(file_path):
+                continue
+            if os.path.isdir(file_path):
+                expanded.extend(self._collect_images_from_dir(file_path))
+            else:
+                if self._is_supported_file(file_path):
+                    expanded.append(file_path)
+        return expanded
+
+    def _collect_images_from_dir(self, folder_path):
+        images = []
+        for root, _, files in os.walk(folder_path):
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                if ext in self.supported_image_exts:
+                    images.append(os.path.join(root, name))
+        images.sort()
+        return images
+
+    def _is_supported_file(self, file_path):
+        ext = os.path.splitext(file_path)[1].lower()
+        return ext in self.supported_file_exts
 
     def _remove_selected(self):
         for item in self.task_tree.selection():
@@ -549,14 +708,16 @@ class AppUI:
                 del self.tasks[item]
             self.task_tree.delete(item)
 
-    def _clear_tasks(self):
+    def _clear_tasks(self, log_message=True):
         for item in list(self.tasks.keys()):
             self.task_tree.delete(item)
         self.tasks.clear()
         # Reset button state
         self.convert_btn.configure(state='normal', text="开始", command=self._start_conversion)
         self.update_status('idle', "Ready")
-        self._log("Task list cleared.")
+        self._set_stage("上传")
+        if log_message:
+            self._log("Task list cleared.")
 
     def _on_task_double_click(self, event):
         item = self.task_tree.identify_row(event.y)
@@ -609,12 +770,15 @@ class AppUI:
         total = summary.get("total", 0)
         success = summary.get("success", 0)
         failures = summary.get("failures", [])
+        self.is_processing = False
         if success > 0:
             self.update_status('success', f"Status: Completed {success}/{total}")
             self.convert_btn.configure(state='normal', text="打开输出文件夹", command=self._open_output_folder)
+            self._set_stage("完成")
         else:
             self.update_status('failed', "Status: Conversion Failed. See log for details.")
             self.convert_btn.configure(state='normal', text="全部开始转换", command=self._start_conversion)
+            self._set_stage("完成")
         if failures:
             for item in failures:
                 self._append_log(f"!!! {item}")
@@ -623,3 +787,28 @@ class AppUI:
         if self.last_output_dir and os.path.exists(self.last_output_dir):
             os.startfile(self.last_output_dir)
         self.convert_btn.configure(text="全部开始转换", command=self._start_conversion)
+        self._set_stage("导出")
+
+    def _set_stage(self, stage):
+        if not hasattr(self, "stage_labels"):
+            return
+        if stage not in self.stage_order:
+            return
+        active_index = self.stage_order.index(stage)
+        for idx, name in enumerate(self.stage_order):
+            label = self.stage_labels.get(name)
+            if not label:
+                continue
+            if idx < active_index:
+                label.configure(foreground=self.COLOR_SUCCESS)
+            elif idx == active_index:
+                label.configure(foreground=self.COLOR_PRIMARY)
+            else:
+                label.configure(foreground="#999999")
+
+    def _should_reset_tasks_for_new_input(self):
+        if self.is_processing:
+            return False
+        if not self.tasks:
+            return False
+        return not any(info.get("status") == "pending" for info in self.tasks.values())
