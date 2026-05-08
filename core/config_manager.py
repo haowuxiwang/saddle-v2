@@ -1,9 +1,20 @@
 import json
 import os
+import sys
+import logging
+
+logger = logging.getLogger(__name__)
+
+def _default_config_path():
+    if getattr(sys, 'frozen', False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "config.json")
 
 class ConfigManager:
-    def __init__(self, config_file="config.json"):
-        self.config_file = config_file
+    def __init__(self, config_file=None):
+        self.config_file = config_file or _default_config_path()
         self.config = {}
         self._load_config()
 
@@ -13,7 +24,7 @@ class ConfigManager:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     self.config = json.load(f)
             except Exception as e:
-                print(f"Error loading config: {e}")
+                logger.warning(f"Error loading config: {e}")
                 self.config = {}
         else:
             self.config = {}
@@ -23,7 +34,7 @@ class ConfigManager:
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(self.config, f, indent=4)
         except Exception as e:
-            print(f"Error saving config: {e}")
+            logger.warning(f"Error saving config: {e}")
 
     def get(self, key, default=None):
         return self.config.get(key, default)
