@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 build/
 dist/
+build_sub/
+dist_sub/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -10,3 +12,4 @@ dist/
 .coverage
 *.log
 config.json
+_verification/
