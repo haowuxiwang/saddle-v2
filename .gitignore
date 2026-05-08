@@ -13,3 +13,4 @@ dist_sub/
 *.log
 config.json
 _verification/
+tests/manual/
